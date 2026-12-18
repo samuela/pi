@@ -85,6 +85,7 @@ import { exportSessionToHtml, type ToolHtmlRenderer } from "./export-html/index.
 import { createToolHtmlRenderer } from "./export-html/tool-renderer.ts";
 import {
 	type AgentActivityOutcome,
+	type BeforeAgentStartEvent,
 	type BoundaryContextPreview,
 	type ContextUsage,
 	type ExecuteToolOptions,
@@ -93,6 +94,7 @@ import {
 	type ExtensionMode,
 	ExtensionRunner,
 	type ExtensionUIContext,
+	type InputEvent,
 	type InputSource,
 	type MessageEndEvent,
 	type MessageStartEvent,
@@ -343,10 +345,157 @@ export interface PromptOptions {
 	preflightResult?: (disposition: PromptDisposition) => void;
 }
 
-interface FollowUpSubmission {
-	phase: "preflight" | "queued" | "in_run";
+type FollowUpSubmissionEvent =
+	| { kind: Exclude<UserMessageSubmissionStatus["kind"], "appended"> }
+	| { kind: "appended"; entryId: string };
+
+// Evidence must not consume a getter invocation that ordinary dispatch needs later.
+function readEvidenceField<T extends object, K extends keyof T>(object: T, key: K): T[K];
+function readEvidenceField(object: object, key: PropertyKey): unknown;
+function readEvidenceField(object: object, key: PropertyKey): unknown {
+	const descriptor = Object.getOwnPropertyDescriptor(object, key);
+	if (descriptor ? !Object.hasOwn(descriptor, "value") : key in object) {
+		throw new TypeError("Submission evidence requires own data fields");
+	}
+	return descriptor?.value;
+}
+
+class FollowUpSubmission {
+	phase: "preflight" | "queued" | "in_run" = "preflight";
 	message?: UserMessage;
 	detachFromQueue?: () => QueueExit | undefined;
+	private evidence:
+		| { provenance: "original"; text: string; images: readonly ImageContent[] }
+		| { provenance: "transformed" | "unknown" } = { provenance: "original", text: "", images: [] };
+
+	constructor(content: string | readonly (TextContent | ImageContent)[], text: string, images?: ImageContent[]) {
+		try {
+			if (typeof content !== "string") {
+				const first =
+					readEvidenceField(content, "length") === 1 + (images?.length ?? 0)
+						? readEvidenceField(content, 0)
+						: undefined;
+				if (
+					!first ||
+					readEvidenceField(first, "type") !== "text" ||
+					readEvidenceField(first, "text") !== text ||
+					readEvidenceField(first, "textSignature") !== undefined
+				) {
+					// sendUserMessage joins text blocks and moves images after the text.
+					this.markTransformed();
+					return;
+				}
+			}
+			this.rememberPayload(text, images);
+		} catch {
+			this.evidence = { provenance: "unknown" };
+		}
+	}
+
+	get provenance(): UserMessageSubmissionStatus["provenance"] {
+		return this.evidence.provenance;
+	}
+
+	markTransformed(): void {
+		if (this.evidence.provenance === "original") this.evidence = { provenance: "transformed" };
+	}
+
+	checkpoint<E>(read: (event: E) => void): ((event: E) => void) | undefined {
+		if (this.evidence.provenance !== "original") return;
+		return (event) => {
+			if (this.evidence.provenance !== "original") return;
+			try {
+				read(event);
+			} catch {
+				// Handler-owned fields can be accessors. An evidence read must not change dispatch.
+				this.evidence = { provenance: "unknown" };
+			}
+		};
+	}
+
+	rememberPayload(text: string, images: readonly ImageContent[] = []): void {
+		if (this.evidence.provenance !== "original") return;
+		try {
+			// Extensions can edit blocks in place; retain immutable string values, not the blocks or decoded bytes.
+			const expected: ImageContent[] = [];
+			for (const image of images) {
+				const type: unknown = readEvidenceField(image, "type");
+				const data: unknown = readEvidenceField(image, "data");
+				const mimeType: unknown = readEvidenceField(image, "mimeType");
+				if (type !== "image" || typeof data !== "string" || typeof mimeType !== "string") {
+					this.evidence = { provenance: "unknown" };
+					return;
+				}
+				expected.push({ type, data, mimeType });
+			}
+			this.evidence = { provenance: "original", text, images: expected };
+		} catch {
+			// Extensions can supply untyped payloads. Evidence capture must not affect delivery.
+			this.evidence = { provenance: "unknown" };
+		}
+	}
+
+	checkInput(text: unknown, content?: readonly (TextContent | ImageContent)[], imageStart = 0): void {
+		const expected = this.evidence;
+		if (expected.provenance !== "original") return;
+		try {
+			const length = content === undefined ? 0 : readEvidenceField(content, "length");
+			if (text !== expected.text || length - imageStart !== expected.images.length) {
+				this.markTransformed();
+				return;
+			}
+			for (let i = 0; i < expected.images.length; i++) {
+				const image = content && readEvidenceField(content, i + imageStart);
+				if (
+					!image ||
+					readEvidenceField(image, "type") !== "image" ||
+					readEvidenceField(image, "data") !== expected.images[i].data ||
+					readEvidenceField(image, "mimeType") !== expected.images[i].mimeType
+				) {
+					this.markTransformed();
+					return;
+				}
+			}
+		} catch {
+			this.evidence = { provenance: "unknown" };
+		}
+	}
+
+	checkMessage(message: AgentMessage | undefined): void {
+		if (this.evidence.provenance !== "original") return;
+		try {
+			const tracked = this.message;
+			if (!tracked || message !== tracked || readEvidenceField(tracked, "role") !== "user") {
+				this.markTransformed();
+				return;
+			}
+			const content = readEvidenceField(tracked, "content");
+			if (typeof content === "string") {
+				this.markTransformed();
+				return;
+			}
+			const first = readEvidenceField(content, 0);
+			if (
+				!first ||
+				readEvidenceField(first, "type") !== "text" ||
+				readEvidenceField(first, "textSignature") !== undefined
+			) {
+				this.markTransformed();
+			} else this.checkInput(readEvidenceField(first, "text"), content, 1);
+		} catch {
+			this.evidence = { provenance: "unknown" };
+		}
+	}
+
+	checkImage(index: number, data: string, mimeType: string): void {
+		if (this.evidence.provenance !== "original") return;
+		const expected = this.evidence.images[index];
+		if (expected?.data !== data || expected?.mimeType !== mimeType) this.markTransformed();
+	}
+
+	checkImageCount(count: number): void {
+		if (this.evidence.provenance === "original" && count !== this.evidence.images.length) this.markTransformed();
+	}
 }
 
 /** Options for model/thinking mutations. */
@@ -1163,18 +1312,25 @@ export class AgentSession {
 	}
 
 	/** Emit an event to all listeners */
-	private _emit(event: AgentSessionEvent): void {
+	private _emit(event: AgentSessionEvent, checkpoint?: () => void): void {
 		for (const l of this._eventListeners) {
-			l(event);
+			try {
+				l(event);
+			} finally {
+				checkpoint?.();
+			}
 		}
 	}
 
-	private _emitQueueUpdate(): void {
-		this._emit({
-			type: "queue_update",
-			steering: [...this._steeringMessages],
-			followUp: [...this._followUpMessages],
-		});
+	private _emitQueueUpdate(checkpoint?: () => void): void {
+		this._emit(
+			{
+				type: "queue_update",
+				steering: [...this._steeringMessages],
+				followUp: [...this._followUpMessages],
+			},
+			checkpoint,
+		);
 	}
 
 	private async _emitSessionCompactFailed(event: Omit<SessionCompactFailedEvent, "type">): Promise<void> {
@@ -1249,10 +1405,16 @@ export class AgentSession {
 				this._nestedToolCalls.clear();
 			}
 		}
+		const messageEvent = event.type === "message_start" || event.type === "message_end" ? event : undefined;
+		const submission =
+			messageEvent && this._followUpSubmissions?.size ? this._findFollowUpSubmission(messageEvent) : undefined;
+		const checkpoint =
+			messageEvent &&
+			submission?.checkpoint<void>(() => submission.checkMessage(readEvidenceField(messageEvent, "message")));
 		// When a user message starts, check if it's from either queue and remove it BEFORE emitting
 		// This ensures the UI sees the updated queue state
 		if (event.type === "message_start" && event.message.role === "user") {
-			const submission = this._followUpSubmissionsByMessage?.get(event.message);
+			checkpoint?.();
 			if (submission) this._notifyFollowUpSubmission(submission, { kind: "picked_up" });
 			this._overflowRecoveryAttempted = false;
 			const messageText = contentText(event.message.content, "");
@@ -1260,56 +1422,63 @@ export class AgentSession {
 			const steeringIndex = this._steeringMessages.indexOf(messageText);
 			if (steeringIndex !== -1) {
 				this._steeringMessages.splice(steeringIndex, 1);
-				this._emitQueueUpdate();
+				this._emitQueueUpdate(checkpoint);
 			} else {
 				// Check follow-up queue
 				const followUpIndex = this._followUpMessages.indexOf(messageText);
 				if (followUpIndex !== -1) {
 					this._followUpMessages.splice(followUpIndex, 1);
-					this._emitQueueUpdate();
+					this._emitQueueUpdate(checkpoint);
 				}
 			}
 			// Normalize queued images at delivery, before events and persistence see the message,
 			// so they get the same resize as idle prompts with the current model's limits (#11738).
 			if (this._queuedMessagesWithImages.has(event.message)) {
 				this._queuedMessagesWithImages.delete(event.message);
-				await this._normalizeQueuedMessageImages(event.message);
+				await this._normalizeQueuedMessageImages(event.message, submission);
 			}
 		}
 
 		// Emit to extensions first, then notify public listeners.
-		await this._emitExtensionEvent(event);
-		this._emit(event.type === "agent_end" ? { ...event, willRetry: this._willRetryAfterAgentEnd(event) } : event);
+		await this._emitExtensionEvent(event, submission);
+		checkpoint?.();
+		this._emit(
+			event.type === "agent_end" ? { ...event, willRetry: this._willRetryAfterAgentEnd(event) } : event,
+			checkpoint,
+		);
 
 		// Handle session persistence
 		if (event.type === "message_end") {
+			let previousLeaf: string | null | undefined;
+			if (submission?.message) {
+				try {
+					previousLeaf = this.sessionManager.getLeafId();
+				} catch {
+					// An evidence lookup must not interrupt persistence or delivery.
+				}
+			}
 			let entryId: string | undefined;
+			const message = event.message;
 			// Check if this is a custom message from extensions
-			if (event.message.role === "custom") {
+			if (message.role === "custom") {
 				// Persist as CustomMessageEntry
 				entryId = this.sessionManager.appendCustomMessageEntry(
-					event.message.customType,
-					event.message.content,
-					event.message.display,
-					event.message.details,
+					message.customType,
+					message.content,
+					message.display,
+					message.details,
 				);
 			} else if (
-				event.message.role === "system" ||
-				event.message.role === "user" ||
-				event.message.role === "assistant" ||
-				event.message.role === "toolResult"
+				message.role === "system" ||
+				message.role === "user" ||
+				message.role === "assistant" ||
+				message.role === "toolResult"
 			) {
 				// Regular LLM message - persist as SessionMessageEntry
-				entryId = this.sessionManager.appendMessage(event.message);
+				entryId = this.sessionManager.appendMessage(message);
 			}
-			if (entryId) this._entryIdsByMessage.set(event.message, entryId);
-			const submission = this._followUpSubmissionsByMessage?.get(event.message);
-			if (submission) {
-				this._notifyFollowUpSubmission(
-					submission,
-					event.message.role === "user" && entryId ? { kind: "appended", entryId } : { kind: "unknown" },
-				);
-			}
+			if (entryId) this._entryIdsByMessage.set(message, entryId);
+			if (submission?.message) this._reportFollowUpAppend(submission, message, entryId, previousLeaf);
 			// Other message types (bashExecution, compactionSummary, branchSummary) are persisted elsewhere
 
 			if (event.message.role === "assistant") {
@@ -1445,7 +1614,7 @@ export class AgentSession {
 	}
 
 	/** Emit extension events based on agent events */
-	private async _emitExtensionEvent(event: AgentEvent): Promise<void> {
+	private async _emitExtensionEvent(event: AgentEvent, submission?: FollowUpSubmission): Promise<void> {
 		if (event.type === "agent_start") {
 			this._turnIndex = 0;
 			await this._extensionRunner.emit({ type: "agent_start" });
@@ -1468,7 +1637,12 @@ export class AgentSession {
 				type: "message_start",
 				message: event.message,
 			};
-			await this._extensionRunner.emit(extensionEvent);
+			await this._extensionRunner.emit(
+				extensionEvent,
+				submission?.checkpoint<MessageStartEvent>((event) =>
+					submission.checkMessage(readEvidenceField(event, "message")),
+				),
+			);
 		} else if (event.type === "message_update") {
 			const extensionEvent: MessageUpdateEvent = {
 				type: "message_update",
@@ -1481,13 +1655,16 @@ export class AgentSession {
 				type: "message_end",
 				message: event.message,
 			};
-			const replacement = await this._extensionRunner.emitMessageEnd(extensionEvent);
+			submission?.checkMessage(extensionEvent.message);
+			const replacement = await this._extensionRunner.emitMessageEnd(
+				extensionEvent,
+				submission?.checkpoint<MessageEndEvent>((event) =>
+					submission.checkMessage(readEvidenceField(event, "message")),
+				),
+			);
 			if (replacement) {
-				if (replacement !== event.message) {
-					this._notifyFollowUpSubmission(this._followUpSubmissionsByMessage?.get(event.message), {
-						kind: "unknown",
-					});
-				}
+				if (replacement !== event.message) this._notifyFollowUpSubmission(submission, { kind: "unknown" });
+				else submission?.markTransformed();
 				// Untyped extension handlers can return messages with null/missing content;
 				// normalize so it never enters agent state or session history.
 				const normalized =
@@ -2149,8 +2326,23 @@ export class AgentSession {
 			await this._checkCompaction(lastAssistant, false);
 		}
 
+		if (trigger.messageType === "user") submission?.checkInput(trigger.prompt, trigger.images);
 		const selectedToolsBefore = this._baseSystemPromptOptions.selectedTools;
-		const result = await this._extensionRunner.emitBeforeAgentStart(trigger, this._currentBaseSystemPromptOptions());
+		const result = await this._extensionRunner.emitBeforeAgentStart(
+			trigger,
+			this._currentBaseSystemPromptOptions(),
+			trigger.messageType === "user"
+				? submission?.checkpoint<BeforeAgentStartEvent>((event) => {
+						if (readEvidenceField(event, "messageType") !== "user") {
+							submission.markTransformed();
+							return;
+						}
+						const images = readEvidenceField(event, "images");
+						if (images !== trigger.images) submission.markTransformed();
+						else submission.checkInput(readEvidenceField(event, "prompt"), trigger.images);
+					})
+				: undefined,
+		);
 		// Handlers may edit event.systemPromptOptions.selectedTools or call setActiveTools(),
 		// which updates the live loadout instead. An explicit edit wins; otherwise the live
 		// loadout is authoritative, so a setActiveTools() call is not undone here.
@@ -2165,9 +2357,12 @@ export class AgentSession {
 		} else {
 			// Normalize images after before_agent_start so extension-driven model selection
 			// determines the resize profile used for the request and history.
-			const normalized = await this._normalizePromptImages(trigger.images);
+			submission?.checkInput(trigger.prompt, trigger.images);
+			const normalized = await this._normalizePromptImages(trigger.images, submission);
+			submission?.checkInput(trigger.prompt, trigger.images);
 			const text =
 				normalized.hints.length > 0 ? `${trigger.prompt}\n\n${normalized.hints.join("\n")}` : trigger.prompt;
+			submission?.rememberPayload(text, normalized.images);
 			const message: UserMessage = {
 				role: "user",
 				content: [{ type: "text", text }, ...normalized.images],
@@ -2263,12 +2458,24 @@ export class AgentSession {
 		images: ImageContent[] | undefined,
 		source: InputSource,
 		streamingBehavior?: "steer" | "followUp",
+		submission?: FollowUpSubmission,
 	): Promise<{ text: string; images: ImageContent[] | undefined } | undefined> {
 		if (!this._extensionRunner.hasHandlers("input")) {
 			return { text, images };
 		}
 
-		const inputResult = await this._extensionRunner.emitInput(text, images, source, streamingBehavior);
+		const checkpoint = submission?.checkpoint<InputEvent>((event) => {
+			const eventImages = readEvidenceField(event, "images");
+			if (eventImages !== images) submission.markTransformed();
+			else submission.checkInput(readEvidenceField(event, "text"), eventImages);
+		});
+		const inputResult = await this._extensionRunner.emitInput(
+			text,
+			images,
+			source,
+			streamingBehavior,
+			submission && checkpoint ? { checkpoint, transformed: () => submission.markTransformed() } : undefined,
+		);
 		if (inputResult.action === "handled") {
 			return undefined;
 		}
@@ -2280,13 +2487,18 @@ export class AgentSession {
 
 	private async _normalizePromptImages(
 		images: ImageContent[] | undefined,
+		submission?: FollowUpSubmission,
 	): Promise<{ images: ImageContent[]; hints: string[] }> {
 		if (!images) return { images: [], hints: [] };
 
 		const normalizedImages: ImageContent[] = [];
 		const hints: string[] = [];
+		let index = 0;
 		for (const image of images) {
-			const processed = await processImage(Buffer.from(image.data, "base64"), image.mimeType, {
+			const { data, mimeType } = image;
+			// An earlier image's resize can yield before the next image's bytes are read.
+			submission?.checkImage(index++, data, mimeType);
+			const processed = await processImage(Buffer.from(data, "base64"), mimeType, {
 				autoResizeImages: this.settingsManager.getImageAutoResize(),
 				resizeOptions: this._limitsModel()?.inputLimits?.images?.resize,
 			});
@@ -2297,6 +2509,8 @@ export class AgentSession {
 			normalizedImages.push({ type: "image", data: processed.data, mimeType: processed.mimeType });
 			hints.push(...processed.hints);
 		}
+		// Detect inputs skipped when the mutable attachment list shrank while a resize was pending.
+		submission?.checkImageCount(index);
 		return { images: normalizedImages, hints };
 	}
 
@@ -2362,7 +2576,7 @@ export class AgentSession {
 		this._promptPreflightCount++;
 		let prepared: { text: string; images: ImageContent[] | undefined } | undefined;
 		try {
-			prepared = await this._preparePrompt(text, options);
+			prepared = await this._preparePrompt(text, options, submission);
 			if (!prepared) {
 				this._notifyFollowUpSubmission(submission, { kind: "unknown" });
 				return;
@@ -2372,7 +2586,11 @@ export class AgentSession {
 				await this._queuePrompt(prepared.text, prepared.images, options, submission);
 				return;
 			}
-			await this._validateModelAndAuth();
+			try {
+				await this._validateModelAndAuth();
+			} finally {
+				submission?.checkInput(prepared.text, prepared.images);
+			}
 		} finally {
 			this._promptPreflightCount--;
 		}
@@ -2398,28 +2616,35 @@ export class AgentSession {
 	private async _preparePrompt(
 		text: string,
 		options?: PromptOptions,
+		submission?: FollowUpSubmission,
 	): Promise<{ text: string; images: ImageContent[] | undefined } | undefined> {
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		const preflightResult = options?.preflightResult;
 
 		// Emit input event for extension interception (before skill/template expansion)
+		submission?.checkInput(text, options?.images);
 		const processedInput = await this._runInputHandlers(
 			text,
 			options?.images,
 			options?.source ?? "interactive",
 			this.isStreaming ? options?.streamingBehavior : undefined,
+			submission,
 		);
 		if (!processedInput) {
 			preflightResult?.("handled");
 			return undefined;
 		}
 		const { text: currentText, images: currentImages } = processedInput;
+		submission?.checkInput(currentText, currentImages);
 
 		// Expand skill commands (/skill:name args) and prompt templates (/template args)
 		let expandedText = currentText;
 		if (expandPromptTemplates) {
 			expandedText = this._expandSkillCommand(expandedText);
-			expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
+			if (expandedText !== currentText) submission?.markTransformed();
+			const templateText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
+			if (templateText !== expandedText) submission?.markTransformed();
+			expandedText = templateText;
 		}
 
 		return { text: expandedText, images: currentImages };
@@ -2609,7 +2834,9 @@ export class AgentSession {
 	 */
 	private async _queueFollowUp(text: string, images?: ImageContent[], submission?: FollowUpSubmission): Promise<void> {
 		this._followUpMessages.push(text);
-		this._emitQueueUpdate();
+		this._emitQueueUpdate(
+			submission?.provenance === "original" ? () => submission.checkInput(text, images) : undefined,
+		);
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) {
 			content.push(...images);
@@ -2621,26 +2848,36 @@ export class AgentSession {
 			this.agent.followUp(message);
 			return;
 		}
-		tracked.detachFromQueue = this.agent.followUp(message, (kind) => {
-			tracked.detachFromQueue = undefined;
-			this._notifyFollowUpSubmission(tracked, { kind });
-		});
+		tracked.checkMessage(message);
+		tracked.detachFromQueue = this.agent.followUp(
+			message,
+			(kind) => {
+				tracked.detachFromQueue = undefined;
+				this._notifyFollowUpSubmission(tracked, { kind });
+			},
+			tracked.provenance === "original" ? () => tracked.checkMessage(message) : undefined,
+		);
 		this._notifyFollowUpSubmission(tracked, { kind: "queued" });
 	}
 
 	/** Replace a queued user message's images in place with normalized ones, appending hints to its text. */
-	private async _normalizeQueuedMessageImages(message: UserMessage): Promise<void> {
+	private async _normalizeQueuedMessageImages(message: UserMessage, submission?: FollowUpSubmission): Promise<void> {
+		submission?.checkMessage(message);
 		if (typeof message.content === "string") return;
 		const [first, ...rest] = message.content;
 		if (first?.type !== "text") return;
 		const images = rest.filter((block): block is ImageContent => block.type === "image");
-		const normalized = await this._normalizePromptImages(images);
-		const text = normalized.hints.length > 0 ? `${first.text}\n\n${normalized.hints.join("\n")}` : first.text;
+		const normalized = await this._normalizePromptImages(images, submission);
+		const baseText = first.text;
+		submission?.checkMessage(message);
+		submission?.checkInput(baseText, images);
+		const text = normalized.hints.length > 0 ? `${baseText}\n\n${normalized.hints.join("\n")}` : baseText;
 		message.content = [
 			{ type: "text", text },
 			...rest.filter((block) => block.type !== "image"),
 			...normalized.images,
 		];
+		submission?.rememberPayload(text, normalized.images);
 	}
 
 	/**
@@ -2776,7 +3013,7 @@ export class AgentSession {
 		};
 		if (!options?.onSubmissionStatus) return this.prompt(text, promptOptions);
 
-		const submission: FollowUpSubmission = { phase: "preflight" };
+		const submission = new FollowUpSubmission(content, text, images);
 		this._followUpSubmissions ??= new Map();
 		this._followUpSubmissions.set(submission, options.onSubmissionStatus);
 		if (options.deliverAs !== "followUp") {
@@ -2797,9 +3034,51 @@ export class AgentSession {
 		return submission;
 	}
 
+	private _findFollowUpSubmission(event: MessageStartEvent | MessageEndEvent): FollowUpSubmission | undefined {
+		try {
+			return this._followUpSubmissionsByMessage?.get(readEvidenceField(event, "message"));
+		} catch {
+			// Without a readable message identity, settlement ends the observation as unknown.
+			return undefined;
+		}
+	}
+
+	private _reportFollowUpAppend(
+		submission: FollowUpSubmission,
+		message: AgentMessage,
+		entryId: string | undefined,
+		previousLeaf: string | null | undefined,
+	): void {
+		try {
+			if (
+				previousLeaf !== undefined &&
+				message === submission.message &&
+				readEvidenceField(message, "role") === "user" &&
+				entryId &&
+				entryId !== previousLeaf
+			) {
+				const entry = this.sessionManager.getEntry(entryId);
+				if (
+					entry &&
+					readEvidenceField(entry, "type") === "message" &&
+					readEvidenceField(entry, "id") === entryId &&
+					readEvidenceField(entry, "message") === message &&
+					this.sessionManager.getLeafId() === entryId
+				) {
+					submission.checkMessage(message);
+					this._notifyFollowUpSubmission(submission, { kind: "appended", entryId });
+					return;
+				}
+			}
+		} catch {
+			// An evidence lookup must not interrupt persistence or delivery.
+		}
+		this._notifyFollowUpSubmission(submission, { kind: "unknown" });
+	}
+
 	private _notifyFollowUpSubmission(
 		submission: FollowUpSubmission | undefined,
-		status: UserMessageSubmissionStatus,
+		status: FollowUpSubmissionEvent,
 	): void {
 		if (!submission) return;
 		const observe = this._followUpSubmissions?.get(submission);
@@ -2819,9 +3098,13 @@ export class AgentSession {
 				submission.detachFromQueue?.();
 				submission.detachFromQueue = undefined;
 		}
-		// Run extension code outside the queue operation and never await it.
+		const result: UserMessageSubmissionStatus = {
+			...status,
+			provenance: status.kind === "unknown" ? "unknown" : submission.provenance,
+		};
+		// Capture this event's evidence before yielding; observers must not reenter the native operation.
 		void Promise.resolve()
-			.then(() => observe(status))
+			.then(() => observe(result))
 			.catch(() => {});
 	}
 

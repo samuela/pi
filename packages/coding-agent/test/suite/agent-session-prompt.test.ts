@@ -6,12 +6,18 @@ import {
 	fauxAssistantMessage,
 	fauxToolCall,
 	getCurrentSystemPrompt,
+	type ImageContent,
 	type Model,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { BeforeAgentStartEvent, ExtensionAPI, InputEvent } from "../../src/core/extensions/index.ts";
+import type {
+	BeforeAgentStartEvent,
+	ExtensionAPI,
+	InputEvent,
+	UserMessageSubmissionStatus,
+} from "../../src/core/extensions/index.ts";
 import type { PromptTemplate } from "../../src/core/prompt-templates.ts";
 import { createSyntheticSourceInfo } from "../../src/core/source-info.ts";
 import { createTestResourceLoader } from "../utilities.ts";
@@ -201,6 +207,55 @@ describe("AgentSession prompt characterization", () => {
 			data: Buffer.from("normalized").toString("base64"),
 			mimeType: "image/png",
 		});
+	});
+
+	it("does not attest to an attachment removed during normalization and then restored", async () => {
+		let images: ImageContent[] | undefined;
+		const harness = await createHarness({
+			extensionFactories: [
+				(pi) => {
+					pi.on("before_agent_start", (event) => {
+						if (event.messageType === "user") images = event.images;
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("reply")]);
+		const started = Promise.withResolvers<void>();
+		const normalized = Promise.withResolvers<Awaited<ReturnType<typeof processImage>>>();
+		processImage.mockImplementationOnce(() => {
+			started.resolve();
+			return normalized.promise;
+		});
+		const image: ImageContent = { type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" };
+		const statuses: UserMessageSubmissionStatus[] = [];
+		const run = harness.session.sendUserMessage([{ type: "text", text: "two images" }, image, { ...image }], {
+			deliverAs: "followUp",
+			onSubmissionStatus: (status) => {
+				statuses.push(status);
+			},
+		});
+		await started.promise;
+		const removed = images?.pop();
+		normalized.resolve({ ok: true, data: image.data, mimeType: image.mimeType, hints: [] });
+		// Restore after the normalization loop exits, but before its caller resumes.
+		queueMicrotask(() => {
+			if (removed) images?.push(removed);
+		});
+		await run;
+		expect(images).toHaveLength(2);
+		const entry = harness.sessionManager
+			.getEntries()
+			.find((entry) => entry.type === "message" && entry.message.role === "user");
+		expect(entry?.type === "message" && entry.message.role === "user" && entry.message.content).toEqual([
+			{ type: "text", text: "two images" },
+			image,
+		]);
+		expect(statuses).toEqual([
+			{ kind: "picked_up", provenance: "transformed" },
+			{ kind: "appended", provenance: "transformed", entryId: entry?.id },
+		]);
 	});
 
 	it("expands skill commands before sending the prompt", async () => {

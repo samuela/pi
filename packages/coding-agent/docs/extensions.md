@@ -1679,6 +1679,8 @@ pi.sendUserMessage("/review src/index.ts", { expandPromptTemplates: true });
 
 When not streaming, the message is sent immediately and triggers a new turn. When streaming without `deliverAs`, the message is rejected and Pi reports an extension error.
 
+Check `pi.userMessageSubmissionStatusVersion === 1` to detect support for the callback and its provenance field.
+
 ```typescript
 pi.sendUserMessage("And then summarize", {
   deliverAs: "followUp",
@@ -1686,6 +1688,7 @@ pi.sendUserMessage("And then summarize", {
     if (status.kind === "appended") {
       const entry = ctx.sessionManager.getEntry(status.entryId);
       // The entry is for this submission, even if another call sent identical text.
+      // status.provenance describes how its content relates to the submitted content.
     }
   },
 });
@@ -1699,11 +1702,23 @@ pi.sendUserMessage("And then summarize", {
 | `appended` | The user message was appended to the session, with its exact `entryId` (also in an in-memory session). |
 | `cleared` | The queue was cleared before this follow-up was selected. |
 | `rejected` | The submission failed before admission, for example when authentication is unavailable while idle or the observer is used without `deliverAs: "followUp"`. Pi still reports the submission error. |
-| `unknown` | Pi can't link the submission to an append. This includes handled input, extension command dispatch, an explicit `message_end` substitution, a selected message that did not append before the run ended, a deferred submission skipped after an error, and a pending observation ended by reload or session disposal. |
+| `unknown` | Pi can't link the submission to an append. This includes handled input, extension command dispatch, substitution with a different `message_end` message object, an unverified entry ID, a selected message that did not append before the run ended, a deferred submission skipped after an error, and a pending observation ended by reload or session disposal. |
 
 `appended`, `cleared`, `rejected`, and `unknown` end the observation. An idle submission skips `queued` and `selected`. A follow-up still in the queue after an aborted run stays pending until it is selected, cleared, or its observation ends. Reload or disposal ends the observation without clearing the queue. A selection or clear that already happened is still reported before observation ends. Notifications are not awaited; throws and rejected callback promises do not affect delivery. Keep callbacks short and don't use stale extension state after reload or session replacement.
 
-This API follows the resulting message, not the original bytes. Normal input transforms, template expansion, and image normalization can change what is appended. An append does not guarantee provider delivery or a completed response. The callback adds no data to the session or provider request and is not replayed after restart.
+`status.kind` reports the lifecycle of the resulting message. `status.provenance` reports the evidence about its content at that point:
+
+| `status.provenance` | What Pi can establish |
+|---|---|
+| `original` | The submitted text and ordered image attachments are unchanged, apart from Pi's built-in image normalization and its text hints. A string is represented as a single text block. |
+| `transformed` | Pi observed a change or an explicit transform. An identity transform or a later edit that restores the original values still counts. Joining multiple text blocks or moving images after the text also changes the submitted content structure. |
+| `unknown` | Pi could not establish provenance, for example when a handler consumed the input rather than passing it on. |
+
+Provenance describes the event being reported, not a future one. For example, an `original` submission can be queued and then appended as `transformed` after a message handler edits it. Once Pi detects a transformation, later events cannot attest to original content. `rejected` reports the provenance at refusal: missing authentication can reject an `original` submission, or a `transformed` one if an input handler already edited it. Pi checks mutable payloads at dispatch boundaries; it does not observe edits made and undone within a handler or between those checks.
+
+Provenance checks assume ordinary data objects. Pi treats accessor and inherited fields needed for evidence as unavailable rather than invoking getters to inspect them.
+
+An append does not guarantee provider delivery or a completed response. The callback adds no data to the session or provider request and is not replayed after restart.
 
 See [send-user-message.ts](../examples/extensions/send-user-message.ts) for a complete example.
 

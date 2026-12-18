@@ -278,6 +278,20 @@ function snapshotEventHandlers(extensions: Extension[], event: ExtensionEvent["t
 	return extensions.map((ext) => ({ ext, handlers: ext.handlers.get(event)?.slice() ?? [] }));
 }
 
+function callObservedHandler<E>(
+	handler: (event: E, ctx: ExtensionContext) => Promise<unknown>,
+	event: E,
+	ctx: ExtensionContext,
+	checkpoint: (event: E) => void,
+): Promise<unknown> {
+	try {
+		return handler(event, ctx);
+	} finally {
+		// A synchronous edit can be undone in a microtask before the awaited handler completes.
+		checkpoint(event);
+	}
+}
+
 function sameMessages(left: AgentMessage[], right: AgentMessage[]): boolean {
 	return left.length === right.length && left.every((message, index) => message === right[index]);
 }
@@ -1106,14 +1120,20 @@ export class ExtensionRunner {
 		);
 	}
 
-	async emit<TEvent extends RunnerEmitEvent>(event: TEvent): Promise<RunnerEmitResult<TEvent>> {
+	async emit<TEvent extends RunnerEmitEvent>(
+		event: TEvent,
+		checkpoint?: (event: TEvent) => void,
+	): Promise<RunnerEmitResult<TEvent>> {
 		const ctx = this.createContext();
 		let result: SessionBeforeEventResult | undefined;
 
 		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, event.type)) {
 			for (const handler of handlers) {
 				try {
-					const handlerResult = await handler(event, ctx);
+					const handlerResult = await (checkpoint
+						? callObservedHandler(handler, event, ctx, checkpoint)
+						: handler(event, ctx));
+					checkpoint?.(event);
 
 					if (this.isSessionBeforeEvent(event) && handlerResult) {
 						result = handlerResult as SessionBeforeEventResult;
@@ -1122,6 +1142,7 @@ export class ExtensionRunner {
 						}
 					}
 				} catch (err) {
+					checkpoint?.(event);
 					const message = err instanceof Error ? err.message : String(err);
 					const stack = err instanceof Error ? err.stack : undefined;
 					this.emitError({
@@ -1161,16 +1182,22 @@ export class ExtensionRunner {
 		return action;
 	}
 
-	async emitMessageEnd(event: MessageEndEvent): Promise<AgentMessage | undefined> {
+	async emitMessageEnd(
+		event: MessageEndEvent,
+		checkpoint?: (event: MessageEndEvent) => void,
+	): Promise<AgentMessage | undefined> {
 		const ctx = this.createContext();
 		let currentMessage = event.message;
 		let modified = false;
 
 		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "message_end")) {
 			for (const handler of handlers) {
+				const currentEvent: MessageEndEvent = { ...event, message: currentMessage };
 				try {
-					const currentEvent: MessageEndEvent = { ...event, message: currentMessage };
-					const handlerResult = (await handler(currentEvent, ctx)) as MessageEndEventResult | undefined;
+					const handlerResult = (await (checkpoint
+						? callObservedHandler(handler, currentEvent, ctx, checkpoint)
+						: handler(currentEvent, ctx))) as MessageEndEventResult | undefined;
+					checkpoint?.(currentEvent);
 					if (!handlerResult?.message) continue;
 
 					if (handlerResult.message.role !== currentMessage.role) {
@@ -1185,6 +1212,7 @@ export class ExtensionRunner {
 					currentMessage = handlerResult.message;
 					modified = true;
 				} catch (err) {
+					checkpoint?.(currentEvent);
 					const message = err instanceof Error ? err.message : String(err);
 					const stack = err instanceof Error ? err.stack : undefined;
 					this.emitError({
@@ -1440,6 +1468,7 @@ export class ExtensionRunner {
 	async emitBeforeAgentStart(
 		trigger: BeforeAgentStartTrigger,
 		systemPromptOptions: BuildSystemPromptOptions,
+		checkpoint?: (event: BeforeAgentStartEvent) => void,
 	): Promise<BeforeAgentStartCombinedResult> {
 		const currentOptions = normalizeBuildSystemPromptOptions(systemPromptOptions);
 		const renderCurrentSystemPrompt = (): string => buildSystemPrompt(currentOptions);
@@ -1455,16 +1484,19 @@ export class ExtensionRunner {
 
 		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "before_agent_start")) {
 			for (const handler of handlers) {
+				const event: BeforeAgentStartEvent = {
+					...trigger,
+					type: "before_agent_start",
+					get systemPrompt() {
+						return renderCurrentSystemPrompt();
+					},
+					systemPromptOptions: currentOptions,
+				};
 				try {
-					const event: BeforeAgentStartEvent = {
-						...trigger,
-						type: "before_agent_start",
-						get systemPrompt() {
-							return renderCurrentSystemPrompt();
-						},
-						systemPromptOptions: currentOptions,
-					};
-					const handlerResult = await handler(event, ctx);
+					const handlerResult = await (checkpoint
+						? callObservedHandler(handler, event, ctx, checkpoint)
+						: handler(event, ctx));
+					checkpoint?.(event);
 
 					if (handlerResult) {
 						const result = handlerResult as BeforeAgentStartEventResult;
@@ -1474,6 +1506,7 @@ export class ExtensionRunner {
 						}
 					}
 				} catch (err) {
+					checkpoint?.(event);
 					const message = err instanceof Error ? err.message : String(err);
 					const stack = err instanceof Error ? err.stack : undefined;
 					this.emitError({
@@ -1540,28 +1573,35 @@ export class ExtensionRunner {
 		images: ImageContent[] | undefined,
 		source: InputSource,
 		streamingBehavior?: "steer" | "followUp",
+		observation?: { checkpoint: (event: InputEvent) => void; transformed: () => void },
 	): Promise<InputEventResult> {
 		const ctx = this.createContext();
+		const checkpoint = observation?.checkpoint;
 		let currentText = text;
 		let currentImages = images;
 
 		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "input")) {
 			for (const handler of handlers) {
+				const event: InputEvent = {
+					type: "input",
+					text: currentText,
+					images: currentImages,
+					source,
+					streamingBehavior,
+				};
 				try {
-					const event: InputEvent = {
-						type: "input",
-						text: currentText,
-						images: currentImages,
-						source,
-						streamingBehavior,
-					};
-					const result = (await handler(event, ctx)) as InputEventResult | undefined;
+					const result = (await (checkpoint
+						? callObservedHandler(handler, event, ctx, checkpoint)
+						: handler(event, ctx))) as InputEventResult | undefined;
+					checkpoint?.(event);
 					if (result?.action === "handled") return result;
 					if (result?.action === "transform") {
+						observation?.transformed();
 						currentText = result.text;
 						currentImages = result.images ?? currentImages;
 					}
 				} catch (err) {
+					checkpoint?.(event);
 					this.emitError({
 						extensionPath: ext.path,
 						event: "input",

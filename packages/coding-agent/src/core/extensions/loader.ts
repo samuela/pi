@@ -412,6 +412,10 @@ function createExtensionAPI(
 			runtime.sendUserMessage(content, options);
 		},
 
+		get userMessageSubmissionStatusVersion() {
+			return 1 as const;
+		},
+
 		appendEntry(customType: string, data?: unknown): void {
 			assertActive();
 			runtime.appendEntry(customType, data);

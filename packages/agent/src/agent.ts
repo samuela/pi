@@ -154,6 +154,7 @@ type QueueExitObserver = (exit: QueueExit) => void | Promise<void>;
 
 interface QueueExitSubscription {
 	onExit?: QueueExitObserver;
+	captureExit?: () => void;
 	exit?: QueueExit;
 }
 
@@ -167,14 +168,19 @@ class PendingMessageQueue {
 		this.mode = mode;
 	}
 
-	enqueue(message: AgentMessage, onExit?: QueueExitObserver): (() => QueueExit | undefined) | undefined {
+	enqueue(
+		message: AgentMessage,
+		onExit?: QueueExitObserver,
+		captureExit?: () => void,
+	): (() => QueueExit | undefined) | undefined {
 		const length = this.messages.push(message);
 		if (!onExit) return;
-		const subscription: QueueExitSubscription = { onExit };
+		const subscription: QueueExitSubscription = { onExit, captureExit };
 		this.exitSubscriptions ??= [];
 		this.exitSubscriptions[length - 1] = subscription;
 		return () => {
 			subscription.onExit = undefined;
+			subscription.captureExit = undefined;
 			return subscription.exit;
 		};
 	}
@@ -208,6 +214,13 @@ class PendingMessageQueue {
 			const subscription = subscriptions[index];
 			if (!subscription?.onExit) continue;
 			subscription.exit = exit;
+			const captureExit = subscription.captureExit;
+			subscription.captureExit = undefined;
+			try {
+				captureExit?.();
+			} catch {
+				// Capture is best-effort and must not interrupt the queue operation.
+			}
 			// Let continue() reserve its run before observers can call back into the agent.
 			// This microtask still precedes the loop's awaited message lifecycle events.
 			void Promise.resolve()
@@ -354,12 +367,19 @@ export class Agent {
 		this.steeringQueue.enqueue(message);
 	}
 
-	/** Queue a follow-up and notify `onExit` asynchronously. The returned function detaches it and returns any recorded exit. */
-	followUp(message: AgentMessage, onExit: QueueExitObserver): () => QueueExit | undefined;
+	/**
+	 * Queue a follow-up and notify `onExit` asynchronously. The returned function detaches it and returns any recorded exit.
+	 * `captureExit` is for read-only evidence capture at the exit itself; it must not call back into the agent or invoke observers.
+	 */
+	followUp(message: AgentMessage, onExit: QueueExitObserver, captureExit?: () => void): () => QueueExit | undefined;
 	/** Queue a message to run only after the agent would otherwise stop. */
 	followUp(message: AgentMessage): void;
-	followUp(message: AgentMessage, onExit?: QueueExitObserver): (() => QueueExit | undefined) | undefined {
-		return this.followUpQueue.enqueue(message, onExit);
+	followUp(
+		message: AgentMessage,
+		onExit?: QueueExitObserver,
+		captureExit?: () => void,
+	): (() => QueueExit | undefined) | undefined {
+		return this.followUpQueue.enqueue(message, onExit, captureExit);
 	}
 
 	/** Remove all queued steering messages. */

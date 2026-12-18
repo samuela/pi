@@ -1670,9 +1670,13 @@ export interface ResolvedCommand extends RegisteredCommand {
 export type ExtensionHandler<E, R = undefined> = (event: E, ctx: ExtensionContext) => Promise<R | void> | R | void;
 
 /** Status of one follow-up submission made with `pi.sendUserMessage()`. Only `appended` carries a session entry ID. */
-export type UserMessageSubmissionStatus =
+export type UserMessageSubmissionStatus = (
 	| { kind: "queued" | "selected" | "picked_up" | "cleared" | "rejected" | "unknown" }
-	| { kind: "appended"; entryId: string };
+	| { kind: "appended"; entryId: string }
+) & {
+	/** Whether Pi can trace the result to the original payload, allowing built-in image normalization. */
+	provenance: "original" | "transformed" | "unknown";
+};
 
 export interface SendUserMessageOptions {
 	deliverAs?: "steer" | "followUp";
@@ -1837,6 +1841,9 @@ export interface ExtensionAPI {
 	 * Set expandPromptTemplates to dispatch extension commands and expand skill commands and prompt templates.
 	 */
 	sendUserMessage(content: string | (TextContent | ImageContent)[], options?: SendUserMessageOptions): void;
+
+	/** Version of the follow-up status and provenance reported by `pi.sendUserMessage()`. */
+	readonly userMessageSubmissionStatusVersion: 1;
 
 	/** Append a custom entry to the session for state persistence (not sent to LLM). */
 	appendEntry<T = unknown>(customType: string, data?: T): void;

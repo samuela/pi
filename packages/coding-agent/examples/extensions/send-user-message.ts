@@ -66,7 +66,9 @@ export default function (pi: ExtensionAPI) {
 				deliverAs: "followUp",
 				onSubmissionStatus(status) {
 					if (status.kind === "queued") ctx.ui.notify("Follow-up queued", "info");
-					if (status.kind === "appended") ctx.ui.notify(`Follow-up appended: ${status.entryId}`, "info");
+					if (status.kind === "appended") {
+						ctx.ui.notify(`Follow-up appended: ${status.entryId} (${status.provenance})`, "info");
+					}
 					if (status.kind === "cleared") ctx.ui.notify("Follow-up cleared from the queue", "info");
 				},
 			});
