@@ -470,6 +470,17 @@ Fired when an extension registers or unregisters an MCP server after extensions 
 
 See [Session Format](session-format.md) for session storage internals and the SessionManager API.
 
+Pi sets the same `reloadOrigin` on the `session_shutdown` and `session_start` events it emits during an actual reload:
+
+| `reloadOrigin` | Immediate entry point |
+|---|---|
+| `editor_reload` | `/reload` submitted through the interactive editor |
+| `extension_context` | `ctx.reload()` in interactive mode |
+| `mcp_setup_ui` | Reload after the interactive MCP setup UI saves configuration |
+| `unknown` | Direct SDK reload or a non-interactive reload |
+
+Other lifecycle reasons do not carry `reloadOrigin`. It describes how Pi entered the reload flow, not who initiated it. For example, an extension command that calls `ctx.reload()` in the TUI reports `extension_context` even if the user typed that command.
+
 #### session_start
 
 Fired when a session is started, loaded, or reloaded.

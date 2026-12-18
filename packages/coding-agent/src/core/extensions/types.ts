@@ -806,11 +806,16 @@ export interface McpServersChangeEvent {
 // Session Events
 // ============================================================================
 
+/** Immediate entry point for a reload, not the identity or intent of its caller. */
+export type ReloadOrigin = "editor_reload" | "extension_context" | "mcp_setup_ui" | "unknown";
+
 /** Fired when a session is started, loaded, or reloaded */
 export interface SessionStartEvent {
 	type: "session_start";
 	/** Why this session start happened. */
 	reason: "startup" | "reload" | "new" | "resume" | "fork";
+	/** Present only when reason is "reload". */
+	readonly reloadOrigin?: ReloadOrigin;
 	/** Previously active session file. Present for "new", "resume", and "fork". */
 	previousSessionFile?: string;
 }
@@ -879,6 +884,8 @@ export interface SessionCompactFailedEvent {
 export interface SessionShutdownEvent {
 	type: "session_shutdown";
 	reason: "quit" | "reload" | "new" | "resume" | "fork";
+	/** Present only when reason is "reload". */
+	readonly reloadOrigin?: ReloadOrigin;
 	/** Destination session file when shutting down due to session replacement. */
 	targetSessionFile?: string;
 }

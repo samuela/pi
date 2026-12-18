@@ -128,6 +128,7 @@ import {
 	sessionEntryToContextMessages,
 	type UsageEntry,
 } from "../../core/session-manager.ts";
+import { createInteractiveReloadOptions, type InteractiveReloadOrigin } from "../../core/session-reload-origin.ts";
 import type { FullscreenExitOutput, TuiMode } from "../../core/settings-manager.ts";
 import { BUILTIN_SLASH_COMMANDS } from "../../core/slash-commands.ts";
 import { getSourcePackageKey, type SourceInfo } from "../../core/source-info.ts";
@@ -2251,7 +2252,7 @@ export class InteractiveMode {
 					return this.handleResumeSession(sessionPath, options);
 				},
 				reload: async () => {
-					await this.handleReloadCommand();
+					await this.handleReloadCommand("extension_context");
 				},
 			},
 			shutdownHandler: () => {
@@ -3563,7 +3564,7 @@ export class InteractiveMode {
 			}
 			if (text === "/reload") {
 				this.editor.setText("");
-				await this.handleReloadCommand();
+				await this.handleReloadCommand("editor_reload");
 				return;
 			}
 			if (text === "/debug") {
@@ -6789,7 +6790,7 @@ export class InteractiveMode {
 						return;
 					}
 					// The MCP extension reads mcp.json when the session starts.
-					void this.handleReloadCommand();
+					void this.handleReloadCommand("mcp_setup_ui");
 				},
 				() => {
 					done();
@@ -6804,7 +6805,7 @@ export class InteractiveMode {
 	// Command handlers
 	// =========================================================================
 
-	private async handleReloadCommand(): Promise<void> {
+	private async handleReloadCommand(origin: InteractiveReloadOrigin): Promise<void> {
 		if (this.session.isStreaming) {
 			this.showWarning("Wait for the current response to finish before reloading.");
 			return;
@@ -6857,7 +6858,7 @@ export class InteractiveMode {
 		};
 
 		try {
-			await this.session.reload({ beforeSessionStart: restoreChatBeforeSessionStart });
+			await this.session.reload(createInteractiveReloadOptions(origin, restoreChatBeforeSessionStart));
 			restoreChatBeforeSessionStart();
 			this.keybindings.reload();
 			const activeHeader = this.customHeader ?? this.builtInHeader;

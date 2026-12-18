@@ -12,6 +12,7 @@ import {
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
+import { createInteractiveReloadOptions } from "../src/core/session-reload-origin.ts";
 import type {
 	ExtensionFactory,
 	SessionBeforeForkEvent,
@@ -220,10 +221,87 @@ describe("AgentSessionRuntime session lifecycle events", () => {
 
 		await runtimeHost.session.reload();
 
-		expect(events).toEqual([
-			{ type: "session_shutdown", reason: "reload" },
-			{ type: "session_start", reason: "reload" },
+		expect(events).toStrictEqual([
+			{ type: "session_shutdown", reason: "reload", reloadOrigin: "unknown" },
+			{ type: "session_start", reason: "reload", reloadOrigin: "unknown" },
 		]);
+	});
+
+	it.each(["editor_reload", "extension_context", "mcp_setup_ui"] as const)(
+		"emits %s on both reload events without changing the startup order",
+		async (reloadOrigin) => {
+			const events: Array<SessionShutdownEvent | SessionStartEvent | "beforeSessionStart"> = [];
+			const { runtimeHost } = await createRuntimeHost((pi) => {
+				pi.on("session_shutdown", (event) => {
+					events.push(event);
+				});
+				pi.on("session_start", (event) => {
+					events.push(event);
+				});
+			});
+			expect(events).toStrictEqual([{ type: "session_start", reason: "startup" }]);
+			events.length = 0;
+
+			await runtimeHost.session.reload(
+				createInteractiveReloadOptions(reloadOrigin, () => {
+					events.push("beforeSessionStart");
+				}),
+			);
+
+			expect(events).toStrictEqual([
+				{ type: "session_shutdown", reason: "reload", reloadOrigin },
+				"beforeSessionStart",
+				{ type: "session_start", reason: "reload", reloadOrigin },
+			]);
+			events.length = 0;
+
+			const previousSessionFile = runtimeHost.session.sessionFile;
+			await runtimeHost.newSession();
+			await runtimeHost.session.bindExtensions({});
+			expect(events).toStrictEqual([
+				{ type: "session_shutdown", reason: "new", targetSessionFile: runtimeHost.session.sessionFile },
+				{ type: "session_start", reason: "new", previousSessionFile },
+			]);
+		},
+	);
+
+	it("does not inspect options for caller-supplied reload origins", async () => {
+		const events: RecordedSessionEvent[] = [];
+		const { runtimeHost } = await createRuntimeHost((pi) => {
+			pi.on("session_shutdown", (event) => {
+				events.push(event);
+			});
+			pi.on("session_start", (event) => {
+				events.push(event);
+			});
+		});
+		let callbackCalls = 0;
+		const beforeSessionStart = () => {
+			callbackCalls++;
+		};
+		const spoofedOptions = {
+			beforeSessionStart,
+			get reloadOrigin(): never {
+				throw new Error("read an arbitrary reloadOrigin");
+			},
+		};
+		const taggedOptions = createInteractiveReloadOptions("editor_reload", beforeSessionStart);
+		const proxy = new Proxy(taggedOptions, {
+			get(target, key) {
+				if (key !== "beforeSessionStart") throw new Error("inspected reload options");
+				return target.beforeSessionStart;
+			},
+		});
+
+		for (const options of [spoofedOptions, { ...taggedOptions, reloadOrigin: "editor_reload" }, proxy]) {
+			events.length = 0;
+			await runtimeHost.session.reload(options);
+			expect(events).toStrictEqual([
+				{ type: "session_shutdown", reason: "reload", reloadOrigin: "unknown" },
+				{ type: "session_start", reason: "reload", reloadOrigin: "unknown" },
+			]);
+		}
+		expect(callbackCalls).toBe(3);
 	});
 
 	it("emits session_before_fork and session_start and honors cancellation", async () => {

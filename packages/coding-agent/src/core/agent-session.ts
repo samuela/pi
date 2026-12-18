@@ -137,6 +137,7 @@ import {
 	SessionManager,
 	type SessionProjection,
 } from "./session-manager.ts";
+import { getReloadOrigin } from "./session-reload-origin.ts";
 import {
 	applyToolModifiers,
 	type CacheWarmingMode,
@@ -4384,7 +4385,8 @@ export class AgentSession {
 
 		const oldRunner = this._extensionRunner;
 		const previousFlagValues = oldRunner.getFlagValues();
-		await emitSessionShutdownEvent(oldRunner, { type: "session_shutdown", reason: "reload" });
+		const reloadOrigin = getReloadOrigin(options);
+		await emitSessionShutdownEvent(oldRunner, { type: "session_shutdown", reason: "reload", reloadOrigin });
 		oldRunner.invalidate();
 		this._endFollowUpObservations();
 		const getDefaultTools = () =>
@@ -4413,7 +4415,7 @@ export class AgentSession {
 
 		if (this._extensionsBound) {
 			await options?.beforeSessionStart?.();
-			await this._extensionRunner.emit({ type: "session_start", reason: "reload" });
+			await this._extensionRunner.emit({ type: "session_start", reason: "reload", reloadOrigin });
 			this._extensionRunner.reportUnhandledMcpServers();
 			await this.extendResourcesFromExtensions("reload");
 		}

@@ -148,6 +148,7 @@ export type {
 	// Commands
 	RegisteredCommand,
 	RegisteredTool,
+	ReloadOrigin,
 	ReplacedSessionContext,
 	ResolvedCommand,
 	// Events - Resources

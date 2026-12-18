@@ -1,7 +1,8 @@
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { Container, Text } from "@earendil-works/pi-tui";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import type { AgentSessionEvent } from "../../../src/core/agent-session.ts";
+import type { InteractiveReloadOrigin } from "../../../src/core/session-reload-origin.ts";
 import { InteractiveMode } from "../../../src/modes/interactive/interactive-mode.ts";
 import { initTheme } from "../../../src/modes/interactive/theme/theme.ts";
 import { createHarness, createTestUiContext } from "../harness.ts";
@@ -58,7 +59,7 @@ type ReloadCommandContext = {
 		reload: (options?: { beforeSessionStart?: () => void | Promise<void> }) => Promise<void>;
 		resourceLoader: { getThemes: () => { themes: [] } };
 		extensionRunner: unknown;
-		modelRegistry: { getError: () => string | undefined };
+		modelRuntime: { getError: () => string | undefined };
 	};
 	settingsManager: {
 		getHttpIdleTimeoutMs: () => number;
@@ -69,7 +70,7 @@ type ReloadCommandContext = {
 		getShowHardwareCursor: () => boolean;
 		getClearOnShrink: () => boolean;
 	};
-	keybindings: { reload: () => void };
+	keybindings: { reload: () => void; getLoadError: () => string | undefined };
 	customHeader?: unknown;
 	builtInHeader?: unknown;
 	editorContainer: { clear: () => void; addChild: (component: unknown) => void };
@@ -84,6 +85,7 @@ type ReloadCommandContext = {
 	themeController: { applyFromSettings: () => Promise<void> };
 	resetExtensionUI: () => void;
 	rebuildChatFromMessages: () => void;
+	applyRuntimeSettings: () => void;
 	setupAutocompleteProvider: () => void;
 	setupExtensionShortcuts: (runner: unknown) => void;
 	showLoadedResources: (options: unknown) => void;
@@ -99,7 +101,7 @@ type InteractiveModePrototype = {
 		options?: { extensions?: Array<{ path: string }>; force?: boolean; showDiagnosticsWhenQuiet?: boolean },
 	): void;
 	rebindCurrentSession(this: RebindContext, options?: { renderBeforeBind?: boolean }): Promise<void>;
-	handleReloadCommand(this: ReloadCommandContext): Promise<void>;
+	handleReloadCommand(this: ReloadCommandContext, origin: InteractiveReloadOrigin): Promise<void>;
 };
 
 const interactiveModePrototype = InteractiveMode.prototype as unknown as InteractiveModePrototype;
@@ -129,7 +131,7 @@ function createReloadCommandContext(overrides: ReloadCommandContextOverrides = {
 			},
 			resourceLoader: { getThemes: () => ({ themes: [] }) },
 			extensionRunner: {},
-			modelRegistry: { getError: () => undefined },
+			modelRuntime: { getError: () => undefined },
 			...overrides.session,
 		},
 		settingsManager: {
@@ -142,7 +144,7 @@ function createReloadCommandContext(overrides: ReloadCommandContextOverrides = {
 			getClearOnShrink: () => false,
 			...overrides.settingsManager,
 		},
-		keybindings: { reload: () => {}, ...overrides.keybindings },
+		keybindings: { reload: () => {}, getLoadError: () => undefined, ...overrides.keybindings },
 		editorContainer: { clear: () => {}, addChild: () => {}, ...overrides.editorContainer },
 		ui: {
 			setFocus: () => {},
@@ -158,6 +160,7 @@ function createReloadCommandContext(overrides: ReloadCommandContextOverrides = {
 		builtInHeader: overrides.builtInHeader,
 		resetExtensionUI: overrides.resetExtensionUI ?? (() => {}),
 		rebuildChatFromMessages: overrides.rebuildChatFromMessages ?? (() => {}),
+		applyRuntimeSettings: overrides.applyRuntimeSettings ?? (() => {}),
 		setupAutocompleteProvider: overrides.setupAutocompleteProvider ?? (() => {}),
 		setupExtensionShortcuts: overrides.setupExtensionShortcuts ?? (() => {}),
 		showLoadedResources: overrides.showLoadedResources ?? (() => {}),
@@ -383,16 +386,24 @@ describe("regression #5943: session_start transient UI", () => {
 		}
 	});
 
-	it("runs the reload render hook before reload session_start handlers can notify", async () => {
+	it.each([
+		["/reload", "editor_reload"],
+		["/reload-from-extension", "extension_context"],
+	])("reports the origin of %s and renders before session_start can notify", async (command, reloadOrigin) => {
+		initTheme("dark", false);
 		const events: string[] = [];
-		const beforeSessionStart = vi.fn(() => {
-			events.push("render");
-		});
 		const harness = await createHarness({
 			extensionFactories: [
 				(pi) => {
+					pi.registerCommand("reload-from-extension", {
+						description: "Reload through the extension context",
+						handler: async (_args, ctx) => ctx.reload(),
+					});
+					pi.on("session_shutdown", (event) => {
+						events.push(`shutdown:${event.reason}:${event.reloadOrigin}`);
+					});
 					pi.on("session_start", (event, ctx) => {
-						events.push(`start:${event.reason}`);
+						events.push(`start:${event.reason}:${event.reloadOrigin}`);
 						ctx.ui.notify(`notify:${event.reason}`, "error");
 					});
 				},
@@ -400,17 +411,41 @@ describe("regression #5943: session_start transient UI", () => {
 		});
 
 		try {
-			await harness.session.bindExtensions({
-				uiContext: createTestUiContext({ notify: (message) => events.push(message) }),
-				mode: "tui",
+			const reloadContext = createReloadCommandContext({
+				rebuildChatFromMessages: () => events.push("render"),
+				showError: (message) => events.push(message),
 			});
-			expect(events).toEqual(["start:startup", "notify:startup"]);
+			const defaultEditor: { onSubmit?: (text: string) => Promise<void> } = {};
+			const pendingUserInputs: string[] = [];
+			const context = {
+				...reloadContext,
+				session: harness.session,
+				editor: { setText: () => {} },
+				defaultEditor,
+				pendingUserInputs,
+				flushPendingBashComponents: () => {},
+				createExtensionUIContext: () => createTestUiContext({ notify: (message) => events.push(message) }),
+				showStartupNoticesIfNeeded: () => {},
+				handleReloadCommand: interactiveModePrototype.handleReloadCommand,
+			};
+			const tui = InteractiveMode.prototype as unknown as {
+				bindCurrentSessionExtensions(this: typeof context): Promise<void>;
+				setupEditorSubmitHandler(this: typeof context): void;
+			};
+			await tui.bindCurrentSessionExtensions.call(context);
+			tui.setupEditorSubmitHandler.call(context);
+			expect(events).toEqual(["start:startup:undefined", "notify:startup"]);
 
 			events.length = 0;
-			await harness.session.reload({ beforeSessionStart });
+			await defaultEditor.onSubmit?.(command);
+			for (const text of pendingUserInputs) await harness.session.prompt(text);
 
-			expect(beforeSessionStart).toHaveBeenCalledTimes(1);
-			expect(events).toEqual(["render", "start:reload", "notify:reload"]);
+			expect(events).toEqual([
+				`shutdown:reload:${reloadOrigin}`,
+				"render",
+				`start:reload:${reloadOrigin}`,
+				"notify:reload",
+			]);
 		} finally {
 			harness.cleanup();
 		}
@@ -434,7 +469,7 @@ describe("regression #5943: session_start transient UI", () => {
 			},
 		});
 
-		await interactiveModePrototype.handleReloadCommand.call(context);
+		await interactiveModePrototype.handleReloadCommand.call(context, "editor_reload");
 
 		expect(context.hideThinkingBlock).toBe(true);
 		expect(events).toEqual(["reload", "rebuild:true", "start:true"]);
@@ -473,7 +508,7 @@ describe("regression #5943: session_start transient UI", () => {
 			},
 		});
 
-		const reloadPromise = interactiveModePrototype.handleReloadCommand.call(context);
+		const reloadPromise = interactiveModePrototype.handleReloadCommand.call(context, "editor_reload");
 		await reloadWaiting;
 
 		expect(chatRestored).toBe(true);
